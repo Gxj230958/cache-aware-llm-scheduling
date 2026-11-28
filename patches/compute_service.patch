@@ -1,28 +1,11 @@
-From f6287c84b320755ec2d103d96ff40e92ac5848a7 Mon Sep 17 00:00:00 2001
-From: Xingjian Guo <222823329+Gxj230958@users.noreply.github.com>
-Date: Mon, 2 Nov 2026 15:13:36 +0000
-Subject: [PATCH] feat: account executed compute service during cached chunked
- inference
-
-Signed-off-by: Xingjian Guo <222823329+Gxj230958@users.noreply.github.com>
----
- tests/ut/core/test_compute_service.py         |  48 ++++
- .../ut/core/test_compute_service_scheduler.py | 113 ++++++++++
- vllm_ascend/core/compute_service.py           | 109 +++++++++
- vllm_ascend/core/compute_service_scheduler.py | 213 ++++++++++++++++++
- 4 files changed, 483 insertions(+)
- create mode 100644 tests/ut/core/test_compute_service.py
- create mode 100644 tests/ut/core/test_compute_service_scheduler.py
- create mode 100644 vllm_ascend/core/compute_service.py
- create mode 100644 vllm_ascend/core/compute_service_scheduler.py
-
 diff --git a/tests/ut/core/test_compute_service.py b/tests/ut/core/test_compute_service.py
 new file mode 100644
-index 0000000..7048e21
+index 0000000..77718ef
 --- /dev/null
 +++ b/tests/ut/core/test_compute_service.py
-@@ -0,0 +1,48 @@
+@@ -0,0 +1,98 @@
 +import unittest
++import pytest
 +
 +from vllm_ascend.core.compute_service import CostModel, ServiceLedger, Work
 +
@@ -70,12 +53,61 @@ index 0000000..7048e21
 +
 +if __name__ == "__main__":
 +    unittest.main()
++
++
++@pytest.mark.parametrize("weighted", [False, True])
++@pytest.mark.parametrize("system", [False, True])
++def test_partial_replay_conserves_batch_service(weighted, system):
++    model = CostModel(12.0, 1.0, 0.25, 2.0)
++    work = [Work("a", "x", 4, 6, 8), Work("b", "y", 1, 32, 32, 32)]
++    # a replays two prefill positions and its first decode position.
++    result = model.attribute(work, {"a": 9}, {"prefill_ms": 1.0, "decode_ms": 3.0}, weighted, system)
++    a = result["a"]
++    assert a["replay_tokens"] == 3
++    launch = 12.0 * 8.0 / 11.0 if weighted else 6.0
++    assert a["launch_ms"] == pytest.approx(launch)
++    replay = 3.0 + 0.25 * (7 + 8 + 9) + 2.0 + launch * 5.0 / 8.0
++    assert a["replay_ms"] == pytest.approx(replay)
++    assert a["system_ms"] == pytest.approx(replay if system else 0.0)
++    assert result["b"]["replay_tokens"] == 0
++    assert sum(r["tenant_ms"] + r["system_ms"] for r in result.values()) == pytest.approx(
++        sum(model.batch(work).values())
++    )
++
++
++def test_replay_only_reservation_and_idle_return():
++    model = CostModel(8.0, 0.1, 0.0)
++    ledger = ServiceLedger()
++    for rid, user, weight in [("r", "a", 2), ("s", "a", 2), ("t", "b", 1)]:
++        ledger.arrive(rid, user, weight)
++    work = [Work(rid, ledger.active[rid], 1, 10, 10, 8) for rid in ("r", "s", "t")]
++    charges = model.attribute(work, {"r": 11}, {"prefill_ms": 1.0, "decode_ms": 3.0}, True, True)
++    costs = {rid: row["tenant_ms"] for rid, row in charges.items()}
++    assert costs["r"] == 0.0
++    assert ledger.order(work, costs) == ["r", "s", "t"]
++    ledger.charge(work, costs)
++    assert ledger.virtual["a"] == pytest.approx(ledger.virtual["b"] / 2)
++    ledger.depart("r")
++    ledger.depart("s")
++    ledger.arrive("u", "a", 2)
++    assert ledger.virtual["a"] == ledger.virtual["b"]
++
++
++def test_dlpm_refill_and_admission_prefix():
++    from vllm_ascend.core.compute_service import dlpm_admissions
++
++    initial = {"x": 0, "y": -11, "idle": -1}
++    queue = [("a", "x", 8, 24), ("b", "x", 5, 10), ("c", "y", 10, 22)]
++    rows = list(dlpm_admissions(queue, initial, 8))
++    assert [rid for rid, _ in rows] == ["a", "c", "b"]
++    assert rows[0][1] == {"x": -8, "y": -3, "idle": 7}
++    assert initial["x"] == 0
 diff --git a/tests/ut/core/test_compute_service_scheduler.py b/tests/ut/core/test_compute_service_scheduler.py
 new file mode 100644
-index 0000000..e94edf2
+index 0000000..f445cf9
 --- /dev/null
 +++ b/tests/ut/core/test_compute_service_scheduler.py
-@@ -0,0 +1,113 @@
+@@ -0,0 +1,147 @@
 +import time
 +from types import SimpleNamespace
 +from unittest.mock import patch
@@ -189,16 +221,50 @@ index 0000000..e94edf2
 +    with patch.object(scheduler.ledger, "order", return_value=["r"]) as order:
 +        assert scheduler._order([request]) == [request]
 +    assert order.call_args.args[1] == {"r": 66}
++
++
++def test_reservation_uses_live_cache_and_debits_only_executed_suffix():
++    scheduler = object.__new__(ComputeServiceScheduler)
++    scheduler.accounting = "weighted_system"
++    scheduler.ledger = ServiceLedger()
++    scheduler.ledger.arrive("r", "u")
++    scheduler.scheduler_config = SimpleNamespace(long_prefill_token_threshold=64)
++    scheduler.max_num_scheduled_tokens = 512
++    scheduler.token_progress = {"r": 130}
++    scheduler.cost_model = CostModel(6.0, 1.0, 0.0)
++    scheduler.profiled_coefficients = {"prefill_ms": 1.0, "decode_ms": 3.0}
++    scheduler.kv_cache_manager = SimpleNamespace(get_computed_blocks=lambda r: (None, 128))
++    request = SimpleNamespace(
++        request_id="r",
++        num_tokens=132,
++        num_prompt_tokens=132,
++        num_computed_tokens=0,
++        num_cached_tokens=0,
++        skip_reading_prefix_cache=False,
++    )
++    with patch.object(scheduler.ledger, "order", return_value=["r"]) as order:
++        assert scheduler._order([request]) == [request]
++    work, costs = order.call_args.args
++    assert (work[0].context_tokens, work[0].query_tokens) == (128, 4)
++    assert costs["r"] == pytest.approx(5.0)
++    scheduler.pending_work = work
++    scheduler.batch_started = time.perf_counter()
++    scheduler.batch_number = 0
++    scheduler.service_log = None
++    scheduler.requests = {"r": request}
++    with patch.object(Scheduler, "update_from_output", return_value={}):
++        scheduler.update_from_output(None, None)
++    assert scheduler.ledger.service["u"] == costs["r"]
 diff --git a/vllm_ascend/core/compute_service.py b/vllm_ascend/core/compute_service.py
 new file mode 100644
-index 0000000..b8aa088
+index 0000000..a304c1a
 --- /dev/null
 +++ b/vllm_ascend/core/compute_service.py
-@@ -0,0 +1,109 @@
+@@ -0,0 +1,160 @@
 +"""Virtual service accounting for executed prefill chunks and decode tokens."""
 +
 +import math
-+from dataclasses import dataclass
++from dataclasses import dataclass, replace
 +
 +
 +@dataclass(frozen=True)
@@ -249,6 +315,57 @@ index 0000000..b8aa088
 +            + self.decode_token_ms * w.decode_tokens
 +            for w in work
 +        }
++
++    def attribute(self, work, progress, profile, weighted, system_replay):
++        """Split a single physical batch into tenant and rematerialization charges."""
++
++        def phase(item):
++            return profile["prefill_ms"] * item.prefill_tokens + profile["decode_ms"] * item.decode_tokens
++
++        def variable(item):
++            return (
++                self.token_ms * item.query_tokens
++                + self.attention_pair_ms * item.attention_pairs
++                + self.decode_token_ms * item.decode_tokens
++            )
++
++        weights = {w.request_id: phase(w) for w in work}
++        total = sum(weights.values())
++        result = {}
++        for w in work:
++            weight = weights[w.request_id]
++            share = weight / total if weighted and total else 1 / len(work)
++            launch = self.launch_ms * share
++            physical = launch + variable(w)
++            overlap = max(0, min(w.query_tokens, progress.get(w.request_id, 0) - w.context_tokens))
++            old = replace(w, query_tokens=overlap)
++            fraction = phase(old) / weight if weight else overlap / w.query_tokens
++            replay = launch * fraction + variable(old)
++            system = replay if system_replay else 0.0
++            result[w.request_id] = dict(
++                tenant_ms=physical - system, system_ms=system, replay_tokens=overlap, replay_ms=replay, launch_ms=launch
++            )
++        return result
++
++
++def dlpm_admissions(candidates, deficits, quantum):
++    """Yield the prospective admission order and balances immediately after each admission.
++
++    Candidates are (request ID, tenant, matched prefix, full length). The caller commits
++    only the prefix of this order admitted by the single-worker engine.
++    """
++    remaining = sorted(candidates, key=lambda row: -row[2])
++    balances = deficits.copy()
++    while remaining:
++        if all(balances[user] <= 0 for _, user, _, _ in remaining):
++            rounds = min(1 + int(-balances[u] // quantum) for _, u, _, _ in remaining)
++            for user, value in balances.items():
++                if value <= 0:
++                    balances[user] += min(rounds, 1 + int(-value // quantum)) * quantum
++        i = next(i for i, row in enumerate(remaining) if balances[row[1]] > 0)
++        rid, user, cached, length = remaining.pop(i)
++        balances[user] -= length - cached
++        yield rid, balances.copy()
 +
 +
 +class ServiceLedger:
@@ -306,10 +423,10 @@ index 0000000..b8aa088
 +        return ordered
 diff --git a/vllm_ascend/core/compute_service_scheduler.py b/vllm_ascend/core/compute_service_scheduler.py
 new file mode 100644
-index 0000000..adf39fc
+index 0000000..cb7ef91
 --- /dev/null
 +++ b/vllm_ascend/core/compute_service_scheduler.py
-@@ -0,0 +1,213 @@
+@@ -0,0 +1,261 @@
 +"""vLLM V1 scheduler with cache-aware virtual compute service accounting."""
 +
 +import json
@@ -320,7 +437,15 @@ index 0000000..adf39fc
 +from vllm.v1.core.sched.request_queue import FCFSRequestQueue
 +from vllm.v1.core.sched.scheduler import Scheduler
 +
-+from vllm_ascend.core.compute_service import CostModel, ServiceLedger, Work
++from vllm_ascend.core.compute_service import CostModel, ServiceLedger, Work, dlpm_admissions
++
++
++ATTRIBUTIONS = {
++    "equal_tenant": (False, False),
++    "weighted_tenant": (True, False),
++    "equal_system": (False, True),
++    "weighted_system": (True, True),
++}
 +
 +
 +class ComputeServiceScheduler(Scheduler):
@@ -343,6 +468,8 @@ index 0000000..adf39fc
 +        self.profiled_coefficients = config.get("profiled_coefficients")
 +        if self.accounting == "profiled" and self.profiled_coefficients is None:
 +            raise ValueError("Profiled VTC requires separately fitted token coefficients")
++        self.quantum = config.get("quantum", 256)
++        self.deficits = {}
 +        self.ledger = ServiceLedger()
 +        self.service_log = Path(config["log"]) if config.get("log") else None
 +        if self.service_log:
@@ -357,6 +484,8 @@ index 0000000..adf39fc
 +        user = str(metadata["fair_user"])
 +        weight = float(metadata.get("fair_weight", 1.0))
 +        self.ledger.arrive(request.request_id, user, weight)
++        if self.accounting == "dlpm":
++            self.deficits.setdefault(user, 0)
 +        super().add_request(request)
 +
 +    def _work(self, request, query, context):
@@ -369,15 +498,26 @@ index 0000000..adf39fc
 +            max(0, request.num_cached_tokens),
 +        )
 +
++    def _context(self, request):
++        if request.num_computed_tokens or request.skip_reading_prefix_cache:
++            return request.num_computed_tokens
++        return self.kv_cache_manager.get_computed_blocks(request)[1]
++
++    def _attributions(self, work):
++        return self.cost_model.attribute(
++            work, self.token_progress, self.profiled_coefficients, *ATTRIBUTIONS[self.accounting]
++        )
++
 +    def _predicted(self, requests):
 +        work = []
 +        threshold = self.scheduler_config.long_prefill_token_threshold
 +        for request in requests:
-+            query = max(1, request.num_tokens - request.num_computed_tokens)
++            context = self._context(request) if self.accounting in ATTRIBUTIONS else request.num_computed_tokens
++            query = max(1, request.num_tokens - context)
 +            if threshold > 0:
 +                query = min(query, threshold)
 +            query = min(query, self.max_num_scheduled_tokens)
-+            work.append(self._work(request, query, request.num_computed_tokens))
++            work.append(self._work(request, query, context))
 +        return work
 +
 +    def _order(self, requests):
@@ -401,6 +541,8 @@ index 0000000..adf39fc
 +                + self.profiled_coefficients["decode_ms"] * w.decode_tokens
 +                for w in work
 +            }
++        elif self.accounting in ATTRIBUTIONS:
++            costs = {rid: a["tenant_ms"] for rid, a in self._attributions(work).items()}
 +        else:
 +            costs = self.cost_model.batch(work)
 +        ordered = self.ledger.order(work, costs)
@@ -446,12 +588,27 @@ index 0000000..adf39fc
 +    def schedule(self):
 +        self.batch_preemptions = []
 +        preempted = None
-+        if self.accounting != "fcfs":
++        admissions = []
++        if self.accounting == "dlpm":
++            if self.waiting and len(self.running) < self.max_num_running_reqs:
++                by_id = {r.request_id: r for r in self.waiting}
++                candidates = [
++                    (rid, self.ledger.active[rid], self._context(r), r.num_tokens) for rid, r in by_id.items()
++                ]
++                admissions = list(dlpm_admissions(candidates, self.deficits, self.quantum))
++                self.waiting = FCFSRequestQueue(by_id[rid] for rid, _ in admissions)
++        elif self.accounting != "fcfs":
 +            preempted = self._admit_waiting_users()
 +            self.running[:] = self._order(self.running)
 +            self.waiting = FCFSRequestQueue(self._order(self.waiting))
 +            self.skipped_waiting = FCFSRequestQueue(self._order(self.skipped_waiting))
 +        output = super().schedule()
++        if admissions:
++            admitted = [rid for rid, _ in admissions if rid in output.num_scheduled_tokens]
++            if admitted != [rid for rid, _ in admissions[: len(admitted)]]:
++                raise RuntimeError("DLPM admission order diverged from engine capacity order")
++            if admitted:
++                self.deficits = admissions[len(admitted) - 1][1]
 +        if preempted is not None:
 +            # The worker drops the persistent batch entry before resumption.
 +            self.waiting.add_request(preempted)
@@ -466,13 +623,14 @@ index 0000000..adf39fc
 +    def update_from_output(self, scheduler_output, model_runner_output):
 +        execution_ms = (time.perf_counter() - self.batch_started) * 1000
 +        work = self.pending_work
++        attribution = self._attributions(work) if self.accounting in ATTRIBUTIONS else {}
 +        tokens = {}
 +        for item in work:
 +            previous = self.token_progress.get(item.request_id, 0)
 +            end = item.context_tokens + item.query_tokens
 +            prefill = max(0, min(item.prompt_tokens, end) - min(item.prompt_tokens, previous))
 +            decode = max(0, end - max(previous, item.prompt_tokens))
-+            if self.accounting == "token":
++            if self.accounting in ("token", "dlpm"):
 +                # Completing prefill produces the request's first output token.
 +                decode += int(previous < item.prompt_tokens <= end)
 +            tokens[item.request_id] = prefill, decode
@@ -485,6 +643,12 @@ index 0000000..adf39fc
 +                + self.profiled_coefficients["decode_ms"] * tokens[w.request_id][1]
 +                for w in work
 +            }
++        elif self.accounting in ATTRIBUTIONS:
++            costs = {rid: a["tenant_ms"] for rid, a in attribution.items()}
++        elif self.accounting == "dlpm":
++            for w in work:
++                self.deficits[w.user] -= 2 * tokens[w.request_id][1]
++            costs = self.cost_model.batch(work)
 +        elif self.accounting in ("compute", "fcfs"):
 +            costs = self.cost_model.batch(work)
 +        else:
@@ -501,6 +665,7 @@ index 0000000..adf39fc
 +                            "preemptions": self.batch_preemptions,
 +                            "work": [
 +                                w.__dict__
++                                | attribution.get(w.request_id, {})
 +                                | {
 +                                    "charged_service": costs[w.request_id],
 +                                    "logical_request_id": self.requests[w.request_id].sampling_params.extra_args.get(
@@ -523,6 +688,3 @@ index 0000000..adf39fc
 +                self.ledger.depart(request_id)
 +                self.token_progress.pop(request_id, None)
 +        return result
--- 
-2.34.1
-

@@ -1,0 +1,60 @@
+{
+  "repository": "https://modelscope.cn/models/Qwen/Qwen3-1.7B",
+  "files": [
+    {
+      "Path": "LICENSE",
+      "Revision": "4855588ea1a12789f2e965e5f52a9e4a24c94b2a",
+      "Size": 11343
+    },
+    {
+      "Path": "config.json",
+      "Revision": "ba16748358494dc16019aa354b05b6a175b67ff5",
+      "Size": 726
+    },
+    {
+      "Path": "configuration.json",
+      "Revision": "ba16748358494dc16019aa354b05b6a175b67ff5",
+      "Size": 73
+    },
+    {
+      "Path": "generation_config.json",
+      "Revision": "ba16748358494dc16019aa354b05b6a175b67ff5",
+      "Size": 239
+    },
+    {
+      "Path": "merges.txt",
+      "Revision": "ba16748358494dc16019aa354b05b6a175b67ff5",
+      "Size": 1671853
+    },
+    {
+      "Path": "model.safetensors.index.json",
+      "Revision": "ba16748358494dc16019aa354b05b6a175b67ff5",
+      "Size": 25605
+    },
+    {
+      "Path": "tokenizer.json",
+      "Revision": "ba16748358494dc16019aa354b05b6a175b67ff5",
+      "Size": 11422654
+    },
+    {
+      "Path": "tokenizer_config.json",
+      "Revision": "c230923b64efe6d30f13552ace594b9578fab252",
+      "Size": 9732
+    },
+    {
+      "Path": "vocab.json",
+      "Revision": "ba16748358494dc16019aa354b05b6a175b67ff5",
+      "Size": 2776833
+    },
+    {
+      "Path": "model-00001-of-00002.safetensors",
+      "Revision": "980712f58bdf09497308d37d0e30b535064cde04",
+      "Size": 3441185608
+    },
+    {
+      "Path": "model-00002-of-00002.safetensors",
+      "Revision": "980712f58bdf09497308d37d0e30b535064cde04",
+      "Size": 622329984
+    }
+  ]
+}

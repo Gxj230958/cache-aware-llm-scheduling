@@ -57,3 +57,58 @@ For a pair of users, the fairness metric tracks the absolute difference in their
 [VTC](https://danyangzhuo.com/papers/OSDI24-VTC.pdf) already supports configurable and measured cost functions and tracks service with virtual counters. This project studies joint accounting for prefix reuse, executed chunks, decode contexts and dynamic-batch overhead in a concrete Ascend engine. Its preemptive admission implementation and independent-reference experiments do not inherit VTC's nonpreemptive theoretical bound.
 
 The study uses one dense model, one host, equal weights in measured workloads and local prefix caching. Unequal weights are exercised by the unit tests. The isolated reference assigns a reproducible service value to work; it is not a decomposition of simultaneous physical NPU time. The fixed cost model approximates changing batch efficiency. Output-token limits control generated work, and evaluation concerns scheduling behavior rather than answer quality. Remote KV transfer and speculative decoding are outside the implemented workload.
+
+## Batch-cost attribution experiment
+
+The physical batch model sums a fixed dispatch term, an executed-query term, a query–context attention term and a decode-query term. Each query belongs to either prefill or decode according to its position relative to the end of the prompt. Cached positions below the executed context contribute keys to attention. They contribute zero executed queries. On the archived Qwen3-4B calibration the fitted attention coefficient is zero.
+
+The four ablation arms share one batch model, admission rule, cache probe and reservation procedure. **Equal** divides the dispatch term by the number of requests in the batch. **Phase-weighted** divides it proportionally to the request's executed prefill and decode counts weighted by the independently fitted profiled-VTC coefficients. Both allocations conserve total predicted physical batch cost.
+
+**Tenant replay** assigns all executed cost to the request's tenant. **System replay** uses the largest logical position previously available to this request. Within a chunk starting at position c, the replay length is the intersection of the executed interval with positions below that high-water mark. The replay account receives its exact variable cost, including attention at its original context, and the fraction of this request's launch share corresponding to its phase-weighted replay work. The tenant receives the remainder. Work still present in the prefix cache generates zero replay charge. The high-water mark survives preemption and is discarded when the request departs. The physical total is the sum of both accounts.
+
+The admission prediction for the four experimental arms probes vLLM's live local prefix cache before estimating the next bounded chunk. Reservations use the same attribution function as committed service. The original executed-work scheduler retains its original queue predictor. Comparing the two equal/tenant implementations therefore measures a separate prediction change. The four-arm comparison holds that change fixed.
+
+The single-worker DLPM comparator chooses requests with the longest live matched prefix among tenants with positive deficit. It replenishes nonpositive counters when every waiting tenant has depleted its balance. Admission debits one unit per uncached extend token, followed by two units per generated output token. Only the requests that the engine actually admits commit their provisional counters. Running requests follow vLLM's chunked continuous batching. DLPM uses its own admission mechanism. Each model selects one quantum from 64, 256 and 1,024 using elapsed time on the disjoint calibration stream. The comparator implements the local algorithm in the engine configuration studied here. [Locality-aware Fair Scheduling in LLM Serving, Algorithm 1](https://arxiv.org/html/2501.14312v1)
+
+## Paired traces and experimental unit
+
+Eight seeds each define sixteen requests across four tenants. Private and shared-prefix conditions preserve every request's tenant, prompt length and output budget. Sharing enables document-prefix reuse for two tenants. The long-document and cacheable assignments rotate across seeds. Arrival timing varies independently between a staggered stream and two bursts. The four cells therefore have identical length vectors within a seed. Each seed is assigned a separate Ascend 910B2C, and every policy for that seed runs on that card. Policy and cell orders vary across cards. The four original 32-request streams provide a separate workload comparison.
+
+A resident model warms the same total query sizes 1–512 and output-projection sizes 1–8 as the original study. Before each trial, the engine drains, resets virtual service, deficit counters, replay positions, the service log and the prefix cache, then runs a full workload warmup. It resets the cache again and primes the same declared prefixes before the timed trial. The same four-tenant stream executes in isolation on the same device. Additional single-request trajectories reproduce observed preemption positions and initial cached context for missing query/context/prompt shapes. Evaluation requires an exact match for every charged shape and preserves independent per-request isolated latency. The physical evaluator credits each executed query, including work performed after preemption, to the tenant whose request executed it under every policy.
+
+The primary endpoint is the maximum independent service gap within overlapping continuous backlog intervals. Throughput, P95 time to first token, worst mean tenant slowdown and recomputation characterize the tradeoff. For a given metric and cell, the percent change is 100 times the policy value divided by the reference value, minus 100. Each seed contributes one paired effect. The all-cell estimate first averages the four effects within a seed and then averages across the eight seeds. Percentile intervals use 20,000 resamples of the eight seed blocks and a fixed random seed of 41617. The intervals describe variation across the sampled traces and assigned cards. The descriptive original-stream and cross-model comparisons each have one timed run per policy and condition.
+
+The external workload uses the earliest consecutive group of sixteen feasible, successful requests within a 120-second window in the first BurstGPT CSV. It preserves original timestamps and both token counts. Prompt IDs are reconstructed independently, and tenant IDs cycle across four clients. A separate load-sensitivity check divides the original arrival offsets by eight while keeping every request and output budget fixed. The native-rate trace and the accelerated trace each use one fixed device across policies. The trace contains length and arrival information without the original prompt contents or tenant identities. [BurstGPT dataset and schema](https://github.com/HPMLL/BurstGPT)
+
+The prespecified combined policy uses phase-weighted launch shares and a system replay account. Profiled VTC is the primary external comparator. The equal-launch, tenant-replay arm is the within-design control. The other baseline and cell-specific intervals describe the mechanism and use unadjusted 95% intervals.
+
+## Running the attribution study
+
+After applying the scheduler patch and installing the runtime above, the commands below run the eight matched 4B streams and the four original 1.7B streams. Each command expects the local public checkpoint directories shown and an idle set of the specified devices. The two launches may be run sequentially. Calibration and replay logs are retained beside the policy runs.
+
+```bash
+bash run_on_card.sh 0 0-5 experiment.py --model ../.cache/models/Qwen3-4B \
+  --workload mixed --requests workloads/mixed.json --accounting fcfs \
+  --coefficients results/formal/costs.json --output results/solo-fcfs
+.venv/bin/python launch_study.py --output results/attribution4b --pilot \
+  --solo-pilot results/solo-fcfs/requests.json
+bash run_on_card.sh 0 0-5 run_attribution.py --card 0 --model ../.cache/models/Qwen3-4B \
+  --output results/attribution4b/card0 --coefficients results/formal/costs.json --quantum 256 \
+  --traces workloads/paired/burstgpt-8x.json --policies profiled equal_tenant weighted_system dlpm
+.venv/bin/python launch_transfer.py --output results/attribution17b
+.venv/bin/python summarize_attribution.py --root results/attribution4b \
+  --output results/attribution-summary/4b --paired
+.venv/bin/python summarize_attribution.py --root results/attribution17b \
+  --output results/attribution-summary/17b
+.venv/bin/python plot_attribution.py --summary results/attribution-summary/4b \
+  --transfer results/attribution-summary/17b --output results/attribution-summary/figures
+```
+
+For a single-card reproduction of the mechanism experiment, select one workload and keep the coefficients and quantum fixed. Each `evaluation.json` records the shape coverage, every policy's service gap, latency, throughput and per-tenant slowdown.
+
+```bash
+bash run_on_card.sh 0 0-5 run_attribution.py --card 0 --model ../.cache/models/Qwen3-4B \
+  --coefficients results/formal/costs.json --traces workloads/mixed.json \
+  --policies equal_tenant weighted_tenant equal_system weighted_system profiled dlpm \
+  --quantum 256 --output results/single-card
+```
