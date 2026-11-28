@@ -1,113 +1,107 @@
-# Executed compute service in cached, chunked LLM inference
+# Who pays for a shared inference batch?
 
-Executed-work accounting reduces independently measured service gaps by **16.16% on shared prefixes** and **22.73% on burst arrivals**, compared with profiled VTC. The corresponding median throughput changes are −4.32% and −0.79%. On mixed-length requests without shared prefixes, the same frozen policy has a **122.60% larger service gap** and **7.65% lower throughput**. Explicit cache, chunk and batch accounting provides workload-dependent fairness tradeoffs; accurate aggregate cost prediction alone does not determine a better service allocation.
+**Xingjian Guo**  ·  Independent research  ·  November 2026
 
-The implementation extends vLLM Ascend with weighted virtual-service scheduling, executed-chunk accounting, preemption recomputation and per-batch reservations. The study uses the public Qwen3-4B checkpoint, four workloads, four policies and three independent processes per condition: **48 policy runs, 1,536 completed requests and 46,080 generated tokens**. Every executed query/context/prompt shape has a separately measured service reference.
+On Qwen3-4B, a change in how tenants share fixed batch cost cut the largest mixed-length service gap from **2.55 to 1.22 seconds**. Assigning rematerialization to a separate system account brought the gap to **1.15 seconds**, close to profiled virtual token counting (VTC) at **1.15 seconds**. The original mixed-length stream had been the largest regression of executed-work accounting.
 
-## Policy results
+Across eight matched seeds and four prefix/arrival conditions, phase-weighted accounting with system replay changed the maximum independent service gap by **−13.4% [−16.7, −9.7]** and generated-token throughput by **−1.6% [−3.0, −0.3]** relative to profiled VTC. The largest reduction occurred with shared prefixes and burst arrivals, **−37.0% [−42.8, −31.2]**. Brackets give paired 95% bootstrap intervals.
 
-Entries are median [minimum, maximum] across three independent processes. A smaller service gap, TTFT or slowdown is preferable; larger throughput is preferable. Worst mean user slowdown is the largest of the four per-user mean request slowdowns.
+The implementation extends vLLM Ascend’s single-worker scheduler. The evaluation includes **337 Qwen3-4B policy runs and 28 Qwen3-1.7B policy runs**, covering 6,864 timed requests. Independently timed single-request executions and preemption replays supply a reference for every scheduled query shape.
 
-| Workload | Policy | Output tok/s | P95 TTFT, s | Maximum pair gap, ms | Worst mean user slowdown |
-|---|---|---:|---:|---:|---:|
-| shared | FCFS | 152.26 [148.22, 158.81] | 4.271 [4.241, 4.290] | 9057.1 [8796.9, 9620.3] | 4.236 [4.222, 4.291] |
-| shared | Token VTC | 158.03 [155.07, 158.51] | 4.314 [4.309, 4.392] | 2990.2 [2990.2, 2990.2] | 2.680 [2.673, 2.733] |
-| shared | Profiled VTC | 158.78 [158.10, 159.82] | 3.320 [3.272, 4.011] | 2237.2 [2237.2, 2599.6] | 2.989 [2.833, 3.035] |
-| shared | Executed work | 151.92 [149.39, 153.28] | 3.602 [3.567, 3.694] | 1875.6 [1603.1, 1875.6] | 2.828 [2.778, 2.896] |
-| mixed | FCFS | 148.80 [145.99, 160.75] | 4.564 [4.298, 4.694] | 8530.2 [7893.6, 10285.1] | 4.012 [3.832, 4.117] |
-| mixed | Token VTC | 157.37 [149.79, 159.87] | 4.493 [4.427, 4.695] | 2794.7 [2794.7, 2794.7] | 2.546 [2.515, 2.632] |
-| mixed | Profiled VTC | 163.27 [151.29, 163.57] | 4.009 [3.913, 4.015] | 1117.1 [1117.1, 1894.5] | 2.946 [2.923, 2.992] |
-| mixed | Executed work | 150.78 [148.38, 152.13] | 4.188 [4.177, 4.322] | 2486.6 [2486.6, 2486.6] | 2.886 [2.878, 2.993] |
-| burst | FCFS | 163.95 [162.52, 170.22] | 4.130 [3.948, 4.216] | 10410.0 [10018.7, 13455.8] | 4.352 [4.311, 4.505] |
-| burst | Token VTC | 159.17 [155.92, 160.32] | 3.896 [3.439, 3.933] | 3150.3 [3149.6, 3779.8] | 2.470 [2.459, 2.512] |
-| burst | Profiled VTC | 154.15 [148.03, 156.10] | 3.765 [3.700, 3.921] | 2615.8 [2611.7, 2616.5] | 2.794 [2.777, 2.949] |
-| burst | Executed work | 152.93 [151.73, 155.87] | 3.735 [3.643, 3.744] | 2021.3 [2021.1, 2021.4] | 2.670 [2.616, 2.691] |
-| rejoin | FCFS | 161.15 [156.74, 162.02] | 3.980 [3.841, 4.199] | 7399.8 [7266.9, 8136.5] | 3.914 [3.859, 4.554] |
-| rejoin | Token VTC | 165.42 [164.75, 165.65] | 4.071 [4.067, 4.087] | 3583.3 [3583.3, 3583.3] | 2.489 [2.482, 2.495] |
-| rejoin | Profiled VTC | 157.09 [156.94, 161.16] | 3.874 [3.160, 3.887] | 2296.4 [1839.6, 2296.4] | 2.907 [2.895, 3.160] |
-| rejoin | Executed work | 154.01 [153.53, 158.95] | 1.984 [1.981, 4.059] | 1900.6 [1900.6, 2104.8] | 3.148 [3.111, 3.153] |
+## Where the mixed-length regression came from
 
-![Policy comparison](results/formal/summary/scheduler_comparison.png)
+A dynamic batch may run a 64-token prefill chunk for one tenant and one decode query for another. The fitted Qwen3-4B model spends about 34 ms on fixed dispatch per batch. Dividing that term equally charges both requests a similar amount, even when they perform different work. On three archived mixed-length runs, fixed dispatch represented **94.9%** of predicted cost. Only **2.39%** of predicted cost covered work below the request’s previous high-water mark.
 
-Shared prefixes give executed-work accounting a smaller service gap than profiled VTC in every repetition, while its throughput range is also lower. The 8.50% higher median P95 TTFT is part of this tradeoff. On burst arrivals, the service-gap ranges remain disjoint, whereas throughput and TTFT ranges overlap. These three-run ranges describe observed variability rather than confidence intervals.
+![Batch-cost composition and mixed-length ablation](results/attribution-summary/figures/mixed-mechanism.png)
 
-Mixed-length requests produce the opposite gap ranking: executed work has a 2,486.6 ms median gap versus 1,117.1 ms for profiled VTC. Its median throughput is 150.78 versus 163.27 tok/s. The workload contains no initially cached prefix tokens; shared, burst and rejoin each contain 3,072. The full comparison retains this workload.
+**Figure 1.** Left, median fixed-dispatch share over three archived Qwen3-4B runs per workload. Right, four live policies on the same original mixed-length stream. The dashed line is profiled VTC. The accounting labels give the launch rule and the recipient of replay cost.
 
-For rejoin, executed work has a 17.24% lower median gap and 1.96% lower median throughput than profiled VTC, with overlapping repetition ranges. Its P95 TTFT is 1.984 [1.981, 4.059] seconds, so the 48.80% median reduction does not describe every repetition. Worst mean user slowdown increases by 8.29%, from 2.907 to 3.148. User 0 actually becomes idle before returning in all twelve rejoin runs; the idle interval is 1.420–1.466 seconds.
+The ablation crosses two decisions. Equal and phase-weighted rules split the same fixed batch cost. Phase weights use separately calibrated prefill and decode coefficients. The tenant-replay rule bills all executed work to that tenant. The system-replay rule transfers only the already available portion of a re-executed chunk to the system account. Both rules reserve service using the live cached prefix before admission. All four arms conserve total predicted batch cost.
 
-Token VTC has the lowest worst-user mean slowdown in all four workloads. Its independent service gap is larger than executed work in every workload. The service-gap and slowdown objectives therefore select different policies. The [per-user CSV](results/formal/summary/per_user.csv) retains each user's independent service and slowdown, with all three-run ranges.
-
-![Per-user slowdown](results/formal/summary/slowdown_by_user.png)
-
-## Execution behavior and accounting ablation
-
-The token, profiled and executed-work conditions change the accounting definition while retaining the same service-based admission and batch construction. FCFS provides the engine's arrival-order control. The following values are medians of three independent runs.
-
-| Workload | Policy | Recomputed queries | Preemptions | Mean requests per batch |
-|---|---|---:|---:|---:|
-| shared | Profiled VTC | 1264 | 17 | 7.193 |
-| shared | Executed work | 972 | 14 | 6.734 |
-| mixed | Profiled VTC | 1250 | 19 | 7.579 |
-| mixed | Executed work | 1440 | 23 | 7.109 |
-| burst | Profiled VTC | 1239 | 14 | 7.029 |
-| burst | Executed work | 988 | 18 | 6.896 |
-| rejoin | Profiled VTC | 1288 | 16 | 7.071 |
-| rejoin | Executed work | 2714 | 30 | 7.012 |
-
-Shared-prefix executed work recomputes fewer queries than profiled VTC, but packs fewer requests into each batch. Mixed-length executed work has both more preemptions and more recomputation. Rejoin amplifies that cost: 2,714 recomputed queries and 30 preemptions versus 1,288 and 16. These are measured execution differences, not separate causal interventions.
-
-The frozen executed-cost model's per-run median absolute relative error is 0.97–5.55% over all 48 held-out policy runs; its per-run 95th-percentile error is 3.06–11.54%. Small batch-time errors coexist with the mixed-workload service-gap reversal. A fitted aggregate duration and its allocation among users are distinct quantities.
-
-## Independent references and verification
-
-| Workload | Distinct complete preemption trajectories | Independently covered execution shapes |
-|---|---:|---:|
-| Shared | 59 | 1,005 |
-| Mixed | 51 | 1,090 |
-| Burst | 58 | 990 |
-| Rejoin | 91 | 1,034 |
-
-Each workload has three ordinary isolated runs and three independent runs of its complete replay catalogue: 1,161 isolated request or trajectory executions in total. The evaluator rejects an unreferenced shape. Ordinary isolated request latency supplies slowdown; replayed trajectories supply the additional shapes created by preemption.
-
-Eleven CPU regression tests cover weighted reservations, executed costs, first generated-token accounting, recomputation, idle-user return and pairwise backlog history. The final [protocol validation](results/formal/protocol_validation.json) verifies all original request contents, output lengths, frozen coefficients, warmup sizes, timestamp ordering and token-VTC service totals `P + 2*N` in all twelve token runs. The largest observed submission lateness is 4.063 ms. Policy-process initialization including shape warmup takes 26.29–28.39 seconds with the compilation cache populated; complete workload warmup takes 5.67–6.82 seconds. Both are recorded separately from steady-state measurements.
-
-The [summary CSV](results/formal/summary/metrics.csv), [raw run directories](results/formal), [PDF comparison](results/formal/summary/scheduler_comparison.pdf) and [PDF user plot](results/formal/summary/slowdown_by_user.pdf) retain the complete comparison. `summarize.py` reproduces the figures and tables; `verify_results.py` reproduces the protocol checks. The implementation patch, public dependency revisions and reproduction commands are linked from [README](README.md).
-
-## Experimental setting
-
-The implementation runs the public Qwen3-4B checkpoint in BF16 on one Ascend 910B2C with 64 GiB memory. The engine is the pinned vLLM 0.18.0 core and the official vLLM Ascend v0.18.0 base, with the retained scheduler contribution. Prefix caching and chunked prefill are enabled; the maximum context is 2,048 tokens, the batch budget is 512 queries, at most eight requests run concurrently, and long prefills use 64-token chunks. The asynchronous client submits fixed arrivals to a synchronous model scheduler.
-
-All policies use the same public Triton batch-invariant matrix kernels. Each process warms total query counts 1–512, output-projection request counts 1–8, and a full workload before measurement. The cache is then reset and designated shared prefixes are primed. Initialization and warmup are recorded separately from request elapsed time. Each NPU process checks device health and idleness immediately before initialization; measurements use an exclusive host window.
-
-Public SQuAD 2.0 articles are split into calibration and evaluation partitions. Each evaluation workload contains four equal-weight users, eight requests per user and 960 total generated tokens. Shared-prefix, mixed-length, burst-arrival and returning-user workloads retain the complete token IDs and arrival schedule. The comparisons are FCFS, logical-token VTC, profiled logical-token VTC and executed-work accounting. The three service-based policies share admission, preemption and virtual-counter mechanics. [METHODS.md](METHODS.md) defines these operations and the independent service reference.
-
-## Frozen calibration
-
-Three independent calibration processes provide 552 measured batches. Nonnegative least squares fits one batch-overhead term, an executed-query term, an attention-pair term and an additional decode-query term. The coefficients are fixed before policy evaluation.
-
-| Term | Coefficient |
-|---|---:|
-| Batch overhead | 33.776311 ms |
-| Executed query | 0.00365119 ms/token |
-| Attention pair | 0 ms/pair |
-| Additional decode query | 0.22180644 ms/token |
-
-The profiled VTC baseline fits 0.06012089 ms per prefill token and 5.03149654 ms per decode query. Its accounting uses logical query positions; the executed-work policy charges actual query chunks and divides one batch overhead among the requests that execute in that batch.
-
-| Calibration batches | Count | Median execution (ms) | Maximum execution (ms) | Executed-model median relative error |
+| Launch / replay | Service gap (s) | Output tok/s | P95 TTFT (s) | Worst tenant slowdown |
 |---|---:|---:|---:|---:|
-| Decode | 181 | 35.205 | 42.214 | 2.48% |
-| Mixed prefill/decode | 365 | 35.113 | 43.428 | 1.90% |
-| Prefill | 6 | 36.506 | 38.712 | 4.04% |
+| Profiled VTC | 1.15 | 148.5 | 4.43 | 3.17× |
+| Equal / tenant | 2.55 | 146.5 | 4.26 | 2.86× |
+| Equal / system | 2.93 | 151.8 | 3.89 | 2.82× |
+| Phase / tenant | 1.22 | 152.9 | 4.17 | 3.00× |
+| Phase / system | 1.15 | 153.1 | 4.24 | 2.94× |
 
-The overall median absolute relative error is 2.02%, versus 11.09% for the two-coefficient profiled model. Every measured calibration batch participates in fitting. The zero attention coefficient is the fitted result: under this fixed model, context range and execution path, fixed batch overhead dominates. This calibration does not establish a measurable independent attention-cost slope. Full phase and batch-size residuals are retained in [costs.json](results/formal/costs.json).
+System replay alone changed the mixed-length gap by +15.0%. Phase weighting with tenant replay changed it by −52.1%. Each entry is a single same-card comparison on this stream.
 
-## Evaluation definitions
+## Prefix reuse changes the outcome
 
-Fairness uses independently executed requests and complete preemption-trajectory replay. Each actual query/context/prompt shape receives the median isolated batch execution time from separate runs; the evaluator requires a reference for every observed shape. These reference times do not use the scheduler's fitted coefficients.
+Each of eight seeds supplies the same sixteen requests to four conditions. Two controls independently toggle document-prefix reuse and burst arrivals. In the shared condition, two of four tenants have a stable document prefix primed before timed arrivals. Private prompts have distinct leading markers. Tenant roles rotate across seeds. Each seed stays on one physical card across all policies. The primary outcome credits each executed query with the measured time of exactly matching isolated execution. The maximum gap is measured only while both tenants are continuously backlogged.
 
-The service gap is the maximum difference in weight-normalized service increments for a pair of continuously backlogged users, sampled at batch completions. An idle interval ends that pair's accounting interval. Per-user slowdown averages request latency divided by the same request's median uninterrupted isolated latency. Throughput counts generated output tokens over client elapsed time, and P95 first-token latency includes queueing. Main tables report the median and range of three independent processes for each policy and workload.
+![Paired service gap and throughput effects](results/attribution-summary/figures/paired-effects.png)
 
-## Limitations
+**Figure 2.** Phase-weighted accounting with system replay compared with profiled VTC and the equal-launch, tenant-replay control. Dots show means across eight seeds. Whiskers show seed-block percentile intervals. A lower service gap and higher throughput favor the combined policy.
 
-The study covers one host, one dense pretrained model, equal-weight evaluation workloads and local prefix caching. Unit tests exercise unequal weights. The isolated reference defines a reproducible service value, rather than a decomposition of simultaneous physical NPU time. Batch efficiency and host dispatch costs are approximated by a fixed linear model. The measured runtime uses Triton batch-invariant matrix kernels and synchronous model scheduling. Fixed output lengths control inference work; answer quality is not evaluated. The preemptive implementation does not inherit the original nonpreemptive VTC bound. Remote KV transfer, speculative decoding and multi-node behavior are outside the implemented workloads.
+| Prefix / arrivals | Service gap vs. profiled VTC | Throughput vs. profiled VTC |
+|---|---:|---:|
+| Private / staggered | +3.6% [−4.1, +13.5] | +0.5% [−1.3, +2.4] |
+| Private / burst | +2.2% [+0.0, +5.5] | −0.9% [−1.6, −0.3] |
+| Shared / staggered | −22.6% [−28.4, −16.5] | −5.3% [−9.7, −1.5] |
+| Shared / burst | −37.0% [−42.8, −31.2] | −0.6% [−2.0, +1.0] |
+| Four-cell mean | −13.4% [−16.7, −9.7] | −1.6% [−3.0, −0.3] |
+
+Enabling prefix reuse changed the relative service-gap effect by **-32.7 percentage points** averaged over arrival patterns (95% interval -37.6 to -28.3). The comparison holds tenant, prompt length and output budget fixed within each request.
+
+## Fairness, throughput and latency
+
+All entries compare the same combined policy against the named reference. Differences are first paired within a seed and condition. Each of the eight seeds then contributes one four-condition mean.
+
+| Reference | Service gap | Throughput | P95 TTFT | Worst tenant slowdown |
+|---|---:|---:|---:|---:|
+| FCFS | −67.3% [−69.4, −65.5] | +1.1% | −17.0% | −16.7% |
+| Token VTC | −19.2% [−25.6, −12.4] | −3.1% | −6.8% | +0.8% |
+| Profiled VTC | −13.4% [−16.7, −9.7] | −1.6% | +2.1% | −0.5% |
+| DLPM | −25.1% [−39.4, −10.0] | −0.8% | −23.2% | −6.4% |
+| Original compute | −7.0% [−14.9, +0.3] | −1.1% | −4.1% | −0.6% |
+| Equal / tenant | −7.8% [−17.7, +0.3] | −0.9% | −4.9% | −1.9% |
+
+Against the original executed-work policy, the mean change in gap was −7.0% [−14.9, +0.3]. Against the four-arm equal/tenant control it was −7.8% [−17.7, +0.3]. Both intervals span zero. Phase weighting has a clear effect on the original mixed-length case, while its advantage over the previous scheduler across all paired streams is less certain. Relative to profiled VTC, P95 TTFT changed by +2.1% [−0.6, +4.7] and worst-user slowdown by −0.5% [−1.5, +0.7].
+
+DLPM ranks eligible waiting requests by live cached-prefix length. It spends one deficit unit per uncached extend token at admission and two per generated output token. The single-worker port keeps running requests under vLLM’s continuous batching. The frozen quantum was selected on the calibration workload for each model. [DLPM algorithm](https://arxiv.org/html/2501.14312v1)
+
+## Cross-model transfer
+
+![Two-model service gap on four original workloads](results/attribution-summary/figures/cross-model.png)
+
+**Figure 3.** Maximum service gap for each policy relative to profiled VTC on the same model and stream. Each cell is a single live policy run, evaluated against same-device isolated references. The 1.7B model uses its own dispatch and phase coefficients.
+
+On the original Qwen3-1.7B mixed-length stream, the equal/tenant gap was 1.25 s. Phase weighting alone increased it to 1.71 s. The combined phase/system gap was 1.20 s and profiled VTC reached 1.09 s. The 4B rejoin stream shows the cost of changing the two rules together. Its equal/tenant gap was 2.16 s and its phase/system gap was 2.84 s.
+
+## BurstGPT arrivals at two loads
+
+The external stream preserves the arrival offsets and lengths of 16 consecutive eligible BurstGPT requests spanning 97 s, with 5,495 requested output tokens. Prompt contents and four round-robin tenants are reconstructed. This is a check on measured arrival and length structure. [BurstGPT trace and schema](https://github.com/HPMLL/BurstGPT)
+
+| BurstGPT policy | Service gap (s) | Output tok/s | P95 TTFT (s) | Worst slowdown |
+|---|---:|---:|---:|---:|
+| FCFS | 4.03 | 47.0 | 0.73 | 1.08× |
+| Token VTC | 3.83 | 47.0 | 0.72 | 1.06× |
+| Profiled VTC | 3.83 | 47.0 | 0.71 | 1.08× |
+| DLPM | 3.93 | 47.1 | 0.72 | 1.08× |
+| Original compute | 4.03 | 47.1 | 0.72 | 1.06× |
+| Equal / tenant | 3.86 | 47.0 | 0.72 | 1.07× |
+| Equal / system | 3.69 | 46.9 | 0.73 | 1.08× |
+| Phase / tenant | 3.77 | 46.9 | 0.73 | 1.07× |
+| Phase / system | 3.86 | 47.0 | 0.73 | 1.08× |
+
+A separate load-sensitivity run divides each arrival offset by eight, reducing the arrival span to 12.125 s with identical requests and output budgets. The two loads use separate devices, with all policies sharing one device within a load. The native-rate phase/system run peaked at 5 outstanding requests, versus 11 in the accelerated check. The engine has eight running slots.
+
+| 8× arrival rate | Service gap (s) | Output tok/s | P95 TTFT (s) | Worst slowdown |
+|---|---:|---:|---:|---:|
+| Profiled VTC | 28.15 | 125.4 | 3.58 | 6.09× |
+| DLPM | 24.75 | 115.9 | 6.31 | 5.95× |
+| Equal / tenant | 28.22 | 124.6 | 3.59 | 6.08× |
+| Phase / system | 28.15 | 120.8 | 3.88 | 6.57× |
+
+Under the accelerated arrival stream, the phase/system and profiled-VTC gaps were 28.15 s and 28.15 s. Throughput changed by −3.7%. DLPM achieved the smallest gap among these four policies and the highest P95 time to first token. The synthetic shared-prefix advantage does not carry over to this reconstructed private-prompt window.
+
+## Measurement and limitations
+
+All workers use one Ascend 910B2C for inference. The 4B pilot completed the identical 32-request FCFS stream in 6.84 s alone and a median of 6.63 s over eight simultaneous single-card workers. Each policy trial starts from a drained model and fresh accounting state, receives a full workload warmup, and uses the same cache reset and prefix priming. Frozen coefficients are calibrated separately from evaluation requests.
+
+The primary gap values physical work performed on behalf of each tenant. P95 time to first token and worst mean slowdown measure how users experience that allocation. The two objectives can favor different policies. Dense Qwen models, local KV caching, fixed output lengths, equal tenant weights and one host bound the hardware evidence. Each seed is tied to a card. The paired intervals therefore include variation across both traces and their assigned devices. Cell-specific and secondary-comparator intervals are unadjusted. The BurstGPT stream has reconstructed tenants and offers one descriptive external check.
+
+The complete artifacts include [per-run 4B measurements](results/attribution-summary/4b/runs.csv), [paired uncertainty estimates](results/attribution-summary/4b/paired.csv), [factor contrasts](results/attribution-summary/4b/factor_effects.csv), [1.7B measurements](results/attribution-summary/17b/runs.csv) and [raw timing and replay archives](results/archives). The [methods and run commands](METHODS.md) specify the workload construction and accounting rules. The [original four-workload study](HISTORICAL.md) reports three independent process repetitions per baseline.

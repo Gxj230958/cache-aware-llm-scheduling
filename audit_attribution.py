@@ -70,7 +70,7 @@ def main():
     ]
     args.output.parent.mkdir(exist_ok=True, parents=True)
     with args.output.open("w") as f:
-        out = csv.DictWriter(f, fieldnames=list(rows[0]))
+        out = csv.DictWriter(f, fieldnames=list(rows[0]), lineterminator="\n")
         out.writeheader()
         out.writerows(rows)
     for w in ("shared", "mixed", "burst", "rejoin"):

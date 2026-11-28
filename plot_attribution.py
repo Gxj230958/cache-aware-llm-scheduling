@@ -200,6 +200,11 @@ def transfers(rows4, rows17, out):
         ax.imshow(matrix, cmap=palettes, norm=norm, aspect="auto")
         for i, row in enumerate(matrix):
             for j, v in enumerate(row):
+                rgb = np.asarray(palettes(norm(v))[:3])
+                linear = np.where(
+                    rgb <= 0.04045, rgb / 12.92, ((rgb + 0.055) / 1.055) ** 2.4
+                )
+                luminance = linear @ np.array([0.2126, 0.7152, 0.0722])
                 ax.text(
                     j,
                     i,
@@ -207,7 +212,7 @@ def transfers(rows4, rows17, out):
                     ha="center",
                     va="center",
                     fontsize=8.6,
-                    color="white" if abs(v) > 50 else INK,
+                    color="white" if luminance < 0.23 else INK,
                 )
         ax.set_xticks(range(4), ["Mixed", "Shared", "Burst", "Rejoin"])
         ax.set_yticks(range(len(arms)), arm_labels)
@@ -274,7 +279,11 @@ def cover(rows, out):
         "Qwen3-4B   ·   Eight paired seeds   ·   95% intervals",
         fontsize=10.5,
     )
-    fig.savefig(out / "cover.svg")
+    path = out / "cover.svg"
+    fig.savefig(path)
+    path.write_text(
+        "\n".join(line.rstrip() for line in path.read_text().splitlines()) + "\n"
+    )
     plt.close(fig)
 
 

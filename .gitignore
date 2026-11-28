@@ -7,3 +7,7 @@ __pycache__/
 upstream/
 results/reproduction/
 results/profiler/
+
+results/attribution4b/
+results/attribution17b/
+results/solo-fcfs/
